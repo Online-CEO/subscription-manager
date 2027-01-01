@@ -51,13 +51,16 @@ export CLOUDFLARE_API_TOKEN=你的token
 # Windows PowerShell
 # $env:CLOUDFLARE_API_TOKEN="你的token"
 
-npm run deploy:safe
+# First install only: creates KV if needed. Never use setup to update a live Worker.
+npm run setup
+npm run deploy
+
+# Existing Worker update only (set real account ID too):
+# export CLOUDFLARE_ACCOUNT_ID=<account-id>
+# npm run deploy:safe
 ```
 
-`deploy:safe` 会：
-
-1. `npm run setup` — 自动创建 / 绑定 KV（`SUBSCRIPTIONS_KV`）
-2. `npm run deploy` — 部署 Worker
+`deploy:safe` is for updating an existing Worker only. It requires the Cloudflare account ID and API token, verifies the namespace ID in both Worker settings and the active 100% deployment, and stops on a mismatch, missing permissions or a missing binding. It never creates a namespace and deploys with `--keep-vars`. The initial setup command is only for a new installation.
 
 部署成功后，终端会打印类似：
 
@@ -71,7 +74,7 @@ npm run deploy:safe
 | Secret | 说明 |
 |--------|------|
 | `CLOUDFLARE_API_TOKEN` | 需 Workers 编辑 + KV 编辑权限 |
-| `CLOUDFLARE_ACCOUNT_ID` | 可选 |
+| `CLOUDFLARE_ACCOUNT_ID` | Required for existing production deployment |
 
 3. 推送到 `master` / `main` 或手动运行 **Deploy** workflow  
 

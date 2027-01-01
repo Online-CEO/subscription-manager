@@ -65,13 +65,81 @@ function ensureNamespace(title) {
   return found;
 }
 
+// Existing deployments must retain the precise namespace already bound to the
+// running Worker. Never infer that binding from a namespace title or create
+// replacement namespaces while deploying an existing service.
+async function resolveExistingProductionNamespace({ accountId, token, workerName, fetchImpl = fetch }) {
+  if (!/^[a-f0-9]{32}$/i.test(accountId || '') || !token || !workerName) {
+    throw new Error('Existing-only deployment requires CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN and the Worker name');
+  }
+  const api = `https://api.cloudflare.com/client/v4/accounts/${accountId}`;
+  const read = async (path) => {
+    let response;
+    try {
+      response = await fetchImpl(api + path, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(15000)
+      });
+    } catch {
+      throw new Error('Cloudflare binding metadata request failed; deployment stopped');
+    }
+    if (!response.ok) {
+      throw new Error(`Cloudflare binding metadata request returned HTTP ${response.status}; deployment stopped`);
+    }
+    let envelope;
+    try { envelope = await response.json(); } catch {
+      throw new Error('Cloudflare returned invalid binding metadata; deployment stopped');
+    }
+    if (envelope?.success !== true || !envelope.result) {
+      throw new Error('Cloudflare binding metadata unavailable; deployment stopped');
+    }
+    return envelope.result;
+  };
+  const scriptPath = `/workers/scripts/${encodeURIComponent(workerName)}`;
+  const getKvId = (bindings) => {
+    const named = Array.isArray(bindings) ? bindings.filter(binding => binding.name === PROD_TITLE) : [];
+    if (named.length !== 1 || named[0].type !== 'kv_namespace' ||
+        !/^[a-f0-9]{32}$/i.test(named[0].namespace_id || '')) {
+      throw new Error('Missing or ambiguous existing SUBSCRIPTIONS_KV binding; deployment stopped');
+    }
+    // Do not silently drop additional resource bindings from a deployed Worker.
+    if (bindings.some(binding => binding.name !== PROD_TITLE &&
+        !['plain_text', 'json', 'secret_text'].includes(binding.type))) {
+      throw new Error('Unsupported additional resource binding; deployment stopped');
+    }
+    return named[0].namespace_id;
+  };
+  const settings = await read(scriptPath + '/settings');
+  const id = getKvId(settings.bindings);
+  // Settings can refer to a newer uploaded version. Independently confirm the
+  // binding of the actual 100%-traffic deployment, and reject gradual rollouts.
+  const deployments = await read(scriptPath + '/deployments');
+  const versions = deployments.deployments?.[0]?.versions;
+  if (!Array.isArray(versions) || versions.length !== 1 ||
+      versions[0].percentage !== 100 || !/^[a-f0-9-]{36}$/i.test(versions[0].version_id || '')) {
+    throw new Error('No unambiguous 100% production version; deployment stopped');
+  }
+  const active = await read(scriptPath + '/versions/' + versions[0].version_id);
+  if (getKvId(active.resources?.bindings) !== id) {
+    throw new Error('Worker settings and active deployment binding differ; deployment stopped');
+  }
+  // This is namespace metadata, not the contents of the namespace.
+  const namespace = await read(`/storage/kv/namespaces/${id}`);
+  if (namespace.id !== id) {
+    throw new Error('Existing KV namespace identity mismatch; deployment stopped');
+  }
+  return id;
+}
+
 function updateWranglerToml(prodId, previewId) {
   let content = fs.readFileSync(WRANGLER_TOML, 'utf8');
 
   content = content.replace(/\n# KV 命名空间配置（自动生成）[\s\S]*?(?=\n# 环境变量|\n\[vars\]|\n# 定时任务配置|\n\[triggers\]|$)/m, '\n');
   content = content.replace(/\n\[\[kv_namespaces\]\][\s\S]*?(?=\n\[|\n#|$)/g, '\n');
 
-  const kvBlock = `\n# KV 命名空间配置（自动生成）\n[[kv_namespaces]]\nbinding = "SUBSCRIPTIONS_KV"\nid = "${prodId}"\npreview_id = "${previewId}"\n`;
+  const kvBlock = `\n# KV 命名空间配置（自动生成）\n[[kv_namespaces]]\nbinding = "SUBSCRIPTIONS_KV"\nid = "${prodId}"\n${previewId ? `preview_id = "${previewId}"\n` : ''}`;
 
   if (content.includes('\n[triggers]')) {
     content = content.replace('\n[triggers]', `${kvBlock}\n[triggers]`);
@@ -82,9 +150,20 @@ function updateWranglerToml(prodId, previewId) {
   fs.writeFileSync(WRANGLER_TOML, content, 'utf8');
 }
 
-function main() {
+async function main() {
   if (!fs.existsSync(WRANGLER_TOML)) {
     throw new Error('未找到 wrangler.toml，请在项目根目录执行');
+  }
+
+  if (process.argv.includes('--existing-only')) {
+    const id = await resolveExistingProductionNamespace({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      token: process.env.CLOUDFLARE_API_TOKEN,
+      workerName: readWorkerName()
+    });
+    updateWranglerToml(id, null);
+    console.log('[setup-kv] Existing production binding verified and retained; no namespace created.');
+    return;
   }
 
   const prod = ensureNamespace(PROD_TITLE);
@@ -107,9 +186,10 @@ function main() {
   console.log('[setup-kv] 已更新 wrangler.toml');
 }
 
-try {
-  main();
-} catch (error) {
-  console.error('[setup-kv] 失败:', error.message || error);
-  process.exit(1);
+if (require.main === module) {
+  main().catch(error => {
+    console.error('[setup-kv] Failed:', error.message);
+    process.exitCode = 1;
+  });
 }
+module.exports = { resolveExistingProductionNamespace, updateWranglerToml };
