@@ -24,9 +24,11 @@ export default {
   async scheduled(event, env, ctx) {
     void ctx;
     try {
-      await ensureMigrations(env);
-    } catch (err) {
-      console.error('[index] scheduled 迁移失败:', err);
+      const migration = await ensureMigrations(env);
+      if (migration.reason === 'locked_elsewhere') return;
+    } catch {
+      console.error('[index] Migration stopped; scheduled work skipped');
+      return;
     }
     console.log(
       '[Workers] 定时任务触发',

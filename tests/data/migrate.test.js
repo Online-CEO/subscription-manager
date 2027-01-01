@@ -5,11 +5,13 @@
  * 用 @cloudflare/vitest-pool-workers 提供的真实 KVNamespace 跑，
  * 不需要手写 mock，直接 import { env } from 'cloudflare:test'。
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 // @ts-ignore — vitest-pool-workers 注入的虚拟模块
 import { env } from 'cloudflare:test';
 
 import * as subRepo from '../../src/data/subscriptions.repo.js';
+import app from '../../src/app.js';
+import worker from '../../src/index.js';
 import {
   ensureMigrations,
   migrateSubscriptions,
@@ -112,7 +114,7 @@ describe('migrate.migrateSubscriptions', () => {
 
     // 备份存在，原 Key 已删
     expect(await env.SUBSCRIPTIONS_KV.get('subscriptions_v2_backup')).toBeTruthy();
-    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBeNull();
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(JSON.stringify(old));
   });
 
   it('旧 subscriptions 不存在 → 仅写空索引，不报错', async () => {
@@ -122,9 +124,29 @@ describe('migrate.migrateSubscriptions', () => {
   });
 
   it('旧 subscriptions 是损坏 JSON → 按空处理不抛异常', async () => {
-    await env.SUBSCRIPTIONS_KV.put('subscriptions', '{ this is not valid json');
-    await migrateSubscriptions(env);
+    const malformed = '{ this is not valid json';
+    await env.SUBSCRIPTIONS_KV.put('subscriptions', malformed);
+    await expect(migrateSubscriptions(env)).rejects.toThrow();
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(malformed);
     expect(await subRepo.listIds(env)).toEqual([]);
+  });
+
+  it('rejects duplicate IDs before writing destination records', async () => {
+    const raw = JSON.stringify([{id:'duplicate',name:'A'},{id:'duplicate',name:'B'}]);
+    await env.SUBSCRIPTIONS_KV.put('subscriptions', raw);
+    await expect(migrateSubscriptions(env)).rejects.toThrow();
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(raw);
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions_v2_backup')).toBeNull();
+  });
+
+  it('rejects divergent destination data and retains both versions', async () => {
+    const raw = JSON.stringify([{id:'same',name:'Legacy'}]);
+    await env.SUBSCRIPTIONS_KV.put('subscriptions',raw);
+    await subRepo.save(env,{id:'same',name:'Updated'});
+    await expect(migrateSubscriptions(env)).rejects.toThrow();
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(raw);
+    expect((await subRepo.getById(env,'same')).name).toBe('Updated');
+
   });
 });
 
@@ -232,5 +254,53 @@ describe('migrate.ensureMigrations（编排器）', () => {
   it('迁移成功后会自动释放锁', async () => {
     await ensureMigrations(env);
     expect(await env.SUBSCRIPTIONS_KV.get('migration_lock')).toBeNull();
+  });
+});
+
+
+describe('deployment migration safety guard', () => {
+  it('rejects locked HTTP requests without allowing application operations', async () => {
+    await env.SUBSCRIPTIONS_KV.put('migration_lock','fixture');
+    const res = await app.request('/',{},env);
+    expect(res.status).toBe(503);
+    expect(await env.SUBSCRIPTIONS_KV.get('config')).toBeNull();
+  });
+  it('rejects malformed legacy input through actual HTTP entry point', async () => {
+    const malformed = 'invalid-fixture-json';
+    await env.SUBSCRIPTIONS_KV.put('subscriptions',malformed);
+    const res=await app.request('/',{},env);
+    expect(res.status).toBe(503);
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(malformed);
+    expect(await env.SUBSCRIPTIONS_KV.get('schema_version')).toBeNull();
+  });
+  it('does not initiate notification work while migration is locked', async () => {
+    await env.SUBSCRIPTIONS_KV.put('migration_lock','fixture');
+    const mock=vi.fn(async()=>({ok:true}));
+    vi.stubGlobal('fetch',mock);
+    try {
+      await worker.scheduled(/** @type {any} */({cron:'0 8 * * *'}),env,/** @type {any} */({}));
+      expect(mock).not.toHaveBeenCalled();
+      expect(await env.SUBSCRIPTIONS_KV.get('config')).toBeNull();
+    } finally {vi.unstubAllGlobals();}
+  });
+  it('retains a rollback-compatible original legacy snapshot before new-version writes', async () => {
+    const originals=[{id:'fixture-1',name:'Legacy A'},{id:'fixture-2',name:'Legacy B'}];
+    const raw=JSON.stringify(originals);
+    await env.SUBSCRIPTIONS_KV.put('subscriptions',raw);
+    await ensureMigrations(env);
+    expect(await subRepo.listAll(env)).toEqual(originals);
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(raw);
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions_v2_backup')).toBe(raw);
+    await subRepo.save(env,{id:'fixture-3',name:'New record'});
+    // A later rollback needs reconciliation; do not overwrite original snapshot.
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(raw);
+    expect(await subRepo.listAll(env)).toHaveLength(3);
+  });
+  it('refuses a divergent orphan destination key', async () => {
+    const raw=JSON.stringify([{id:'fixture-orphan',name:'Legacy'}]);
+    await env.SUBSCRIPTIONS_KV.put('subscriptions',raw);
+    await env.SUBSCRIPTIONS_KV.put('sub:fixture-orphan',JSON.stringify({id:'fixture-orphan',name:'Different'}));
+    await expect(migrateSubscriptions(env)).rejects.toThrow();
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(raw);
   });
 });

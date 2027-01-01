@@ -18,9 +18,9 @@ name = "subscription-manager-staging"
 directory = "./public"
 binding = "ASSETS"
 
-# 定时任务配置 - 每小时检查一次（UTC）
+# Keep the existing production schedule at 08:00 UTC daily.
 [triggers]
-crons = ["0 * * * *"]
+crons = ["0 8 * * *"]
 
 # 环境变量（可选，也可以在 Cloudflare Dashboard 中设置）
 [vars]

@@ -68,7 +68,7 @@ function ensureNamespace(title) {
 // Existing deployments must retain the precise namespace already bound to the
 // running Worker. Never infer that binding from a namespace title or create
 // replacement namespaces while deploying an existing service.
-async function resolveExistingProductionNamespace({ accountId, token, workerName, fetchImpl = fetch }) {
+async function resolveExistingProductionNamespace({ accountId, token, workerName, expectedCrons, fetchImpl = fetch }) {
   if (!/^[a-f0-9]{32}$/i.test(accountId || '') || !token || !workerName) {
     throw new Error('Existing-only deployment requires CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN and the Worker name');
   }
@@ -130,7 +130,27 @@ async function resolveExistingProductionNamespace({ accountId, token, workerName
   if (namespace.id !== id) {
     throw new Error('Existing KV namespace identity mismatch; deployment stopped');
   }
+  if (expectedCrons !== undefined) {
+    const remote = await read(scriptPath + '/schedules');
+    const actual = Array.isArray(remote) ? remote : remote.schedules;
+    if (!Array.isArray(actual) ||
+        JSON.stringify(actual.map(entry => entry.cron).sort()) !== JSON.stringify([...expectedCrons].sort())) {
+      throw new Error('Configured cron schedule differs from live production; deployment stopped');
+    }
+  }
   return id;
+}
+
+function readConfiguredCrons() {
+  const text = fs.readFileSync(WRANGLER_TOML, 'utf8');
+  const section = text.match(/^\[triggers\]\s*\r?\n([\s\S]*?)(?=^\[|$)/m);
+  // Existing project uses one inline JSON-compatible cron array. Fail closed
+  // rather than interpreting other TOML formats or overwriting remote cron.
+  const match = section && text.split(/^\[triggers\]\s*\r?\n/m)[1]?.split(/^\[/m)[0].match(/^crons\s*=\s*(\[[^\r\n]+\])\s*$/m);
+  if (!match) throw new Error('Cannot verify configured cron schedule; deployment stopped');
+  const values = JSON.parse(match[1]);
+  if (!Array.isArray(values) || values.some(v => typeof v !== 'string')) throw new Error('Invalid cron schedule');
+  return values;
 }
 
 function updateWranglerToml(prodId, previewId) {
@@ -159,7 +179,8 @@ async function main() {
     const id = await resolveExistingProductionNamespace({
       accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
       token: process.env.CLOUDFLARE_API_TOKEN,
-      workerName: readWorkerName()
+      workerName: readWorkerName(),
+      expectedCrons: readConfiguredCrons()
     });
     updateWranglerToml(id, null);
     console.log('[setup-kv] Existing production binding verified and retained; no namespace created.');

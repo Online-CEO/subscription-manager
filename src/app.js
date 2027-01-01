@@ -34,9 +34,13 @@ const app = new Hono();
 // ─────────────────────────────────────────────────────────────
 app.use('*', async (c, next) => {
   try {
-    await ensureMigrations(c.env);
-  } catch (err) {
-    console.error('[app] 迁移失败，回退继续处理请求:', err);
+    const migration = await ensureMigrations(c.env);
+    if (migration.reason === 'locked_elsewhere') {
+      return c.text('Maintenance in progress', 503, { 'Cache-Control': 'no-store' });
+    }
+  } catch {
+    console.error('[app] Migration stopped; refusing application writes');
+    return c.text('Maintenance in progress', 503, { 'Cache-Control': 'no-store' });
   }
   await next();
   // 基础安全头（不覆盖 handler 显式设置的值）

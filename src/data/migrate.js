@@ -1,20 +1,10 @@
 // @ts-check
 /**
- * 自动数据迁移
- *
- * ── 设计原则 ────────────────────────────────────────────────
- * 1. **幂等**：每个 step 多次执行结果一致，且 `migrate:{step.id}=done` 标记跳过。
- * 2. **可重入安全**：通过 `migration_lock` Key（60s TTL）防止 Cron 与请求并发触发。
- *    最坏情况是其中一方放弃迁移，另一方完成；不会双写。
- * 3. **可累加**：后续 Task 在 `MIGRATION_STEPS` 数组里追加 step，不影响已运行的步骤。
- * 4. **数据安全**：旧 `subscriptions` 单 Key 在迁移成功后改名为
- *    `subscriptions_v2_backup`（7 天 TTL）保留作回滚备份。
- *
- * ── KV 标记一览 ─────────────────────────────────────────────
- *   schema_version           = 'v3'        ← 数据 schema 版本标识，置上后每次请求秒过
- *   migrate:subscriptions_v3 = 'done'      ← 每个 step 自己的标记
- *   migration_lock           = ISO 时间戳   ← TTL 60s 的悲观锁
- *
+ * Idempotent schema v3 migration.
+ * Keep the original legacy subscription array and a non-expiring snapshot;
+ * do not proceed on malformed, duplicate or divergent source records.
+ * The KV lock is best-effort, not a transactional CAS. Upgrades from legacy
+ * production data require a quiescent maintenance window.
  */
 
 import * as subRepo from './subscriptions.repo.js';
@@ -27,7 +17,6 @@ export const SCHEMA_VERSION = 'v3';
 const KEY_SCHEMA_VERSION = 'schema_version';
 const KEY_MIGRATION_LOCK = 'migration_lock';
 const LOCK_TTL_SEC = 60;
-const BACKUP_TTL_SEC = 7 * 24 * 3600;
 
 /**
  * @typedef {Object} MigrationStep
@@ -157,53 +146,63 @@ async function releaseLock(env) {
 // ─────────────────────────────────────────────────────────────
 
 /**
- * 迁移：旧 `subscriptions`（JSON 数组）→ `sub:{id}` 多 Key + `sub_index`。
- *
- * - 读 `subscriptions`，逐条写 `sub:{id}`，构建索引并写 `sub_index`
- * - 旧 `subscriptions` 改名为 `subscriptions_v2_backup`（7 天 TTL）后删除
- * - 旧数据为空或缺失：仅写一个空索引，schema_version 仍写入
- *
- * 幂等性：
- *   - 若 sub_index 已写过且 sub:{id} 已存在，重复执行会覆盖（值相同，影响仅 KV 写次数）
- *   - 若旧 subscriptions 已被改名，第二次读到 null 视为已迁移，跳过
- *
+ * Copy the legacy array into per-subscription records and verify equality.
+ * Preserve the original legacy key and backup for immediate rollback.
+ * Post-upgrade writes require reconciliation before a later rollback.
  * @param {{ SUBSCRIPTIONS_KV: KVNamespace }} env
  */
 export async function migrateSubscriptions(env) {
   const oldRaw = await env.SUBSCRIPTIONS_KV.get('subscriptions');
-
   /** @type {any[]} */
   let oldSubs = [];
-  if (oldRaw) {
-    try {
-      const parsed = JSON.parse(oldRaw);
-      oldSubs = Array.isArray(parsed) ? parsed : [];
-    } catch (err) {
-      console.error('[migrate:subscriptions_v3] 旧数据 JSON 解析失败，按空处理:', err);
-      oldSubs = [];
+  if (oldRaw !== null) {
+    // Fail closed rather than silently replacing malformed legacy records with an empty list.
+    const parsed = JSON.parse(oldRaw);
+    if (!Array.isArray(parsed) ||
+        parsed.some(sub => !sub || typeof sub.id !== 'string' || !sub.id) ||
+        new Set(parsed.map(sub => sub.id)).size !== parsed.length) {
+      throw new Error('Invalid or duplicate legacy subscription IDs; migration stopped');
     }
+    oldSubs = parsed;
   }
 
-  // 写入新结构（即使 oldSubs 为空也要写 sub_index 占位）
-  if (oldSubs.length > 0) {
+  // A retry can see partially written records, but never overwrite a newer
+  // divergent record or delete a record absent from the legacy snapshot.
+  const existingIds = await subRepo.listIds(env);
+  if (oldRaw !== null) {
+    const source = new Map(oldSubs.map(sub => [sub.id, sub]));
+    for (const id of existingIds) {
+      const existing = await subRepo.getById(env, id);
+      if (!source.has(id) || !existing ||
+          JSON.stringify(existing) !== JSON.stringify(source.get(id))) {
+        throw new Error('Legacy and destination records differ; migration stopped');
+      }
+    }
+    // Check any partially written destination key even when the index was not updated.
+    for (const sub of oldSubs) {
+      const raw = await env.SUBSCRIPTIONS_KV.get('sub:' + sub.id);
+      if (raw !== null && raw !== JSON.stringify(sub)) {
+        throw new Error('Unindexed destination record differs; migration stopped');
+      }
+    }
+    const previousBackup = await env.SUBSCRIPTIONS_KV.get('subscriptions_v2_backup');
+    if (previousBackup !== null && previousBackup !== oldRaw) {
+      throw new Error('Existing legacy backup differs; migration stopped');
+    }
+    if (previousBackup === null) {
+      await env.SUBSCRIPTIONS_KV.put('subscriptions_v2_backup', oldRaw);
+    }
     await subRepo.replaceAll(env, oldSubs);
-  } else {
-    // 现有索引可能已有值（来自第二次执行），不要覆盖
-    const existing = await subRepo.listIds(env);
-    if (existing.length === 0) {
-      await env.SUBSCRIPTIONS_KV.put('sub_index', '[]');
+    if (JSON.stringify(await subRepo.listAll(env)) !== JSON.stringify(oldSubs)) {
+      throw new Error('Migrated subscription verification failed; migration stopped');
     }
+    // Keep the original legacy key indefinitely. A code-only rollback is safe
+    // before new-version writes occur; subsequent rollback needs reconciliation.
+  } else if (existingIds.length === 0) {
+    await env.SUBSCRIPTIONS_KV.put('sub_index', '[]');
   }
 
-  // 备份旧数据并删除原 Key
-  if (oldRaw) {
-    await env.SUBSCRIPTIONS_KV.put('subscriptions_v2_backup', oldRaw, {
-      expirationTtl: BACKUP_TTL_SEC
-    });
-    await env.SUBSCRIPTIONS_KV.delete('subscriptions');
-  }
-
-  console.log(`[migrate:subscriptions_v3] 已迁移 ${oldSubs.length} 条订阅`);
+  console.log(`[migrate:subscriptions_v3] Migrated ${oldSubs.length} subscription records`);
 }
 
 /**

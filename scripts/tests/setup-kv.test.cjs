@@ -90,6 +90,14 @@ test('additional unrepresented resource binding refuses', async () => {
   await assert.rejects(mocked.resolve(), /additional resource binding/);
   assert.equal(mocked.calls.length, 1);
 });
+test('keeps exact live cron schedule and refuses schedule changes', async () => {
+  const same = withMock(ok(settings),ok(deployments),ok(activeVersion),ok(namespace),ok({schedules:[{cron:'0 8 * * *'}]}));
+  assert.equal(await same.resolve({expectedCrons:['0 8 * * *']}),activeId);
+  assert.equal(same.calls.length,5);
+  const different = withMock(ok(settings),ok(deployments),ok(activeVersion),ok(namespace),ok({schedules:[{cron:'0 8 * * *'}]}));
+  await assert.rejects(different.resolve({expectedCrons:['0 * * * *']}), /cron schedule differs/);
+  assert.equal(different.calls.length,5);
+});
 test('network error does not leak token or raw API error', async () => {
   const mocked = withMock(new Error('raw api error ' + token));
   await assert.rejects(mocked.resolve(), error => /request failed/.test(error.message) && !error.message.includes(token));
