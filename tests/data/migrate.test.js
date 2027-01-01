@@ -304,3 +304,29 @@ describe('deployment migration safety guard', () => {
     expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(raw);
   });
 });
+
+
+describe('maintenance-mode production cutover gate', () => {
+  it('runs migration but blocks even attempted application POST writes', async () => {
+    const raw=JSON.stringify([{id:'maint-1',name:'Legacy'}]);
+    await env.SUBSCRIPTIONS_KV.put('subscriptions',raw);
+    const config=JSON.stringify({ADMIN_USERNAME:'fixture',ADMIN_PASSWORD:'fixture',JWT_SECRET:'fixture'});
+    await env.SUBSCRIPTIONS_KV.put('config',config);
+    const maintenanceEnv={...env,MIGRATION_MAINTENANCE:'1'};
+    const attempted=new Request('https://example.test/api/subscriptions',{method:'POST',body:JSON.stringify({name:'Must not be added'})});
+    const res=await worker.fetch(attempted,maintenanceEnv,/** @type {any} */({}));
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(await env.SUBSCRIPTIONS_KV.get('config')).toBe(config);
+    expect(await env.SUBSCRIPTIONS_KV.get('subscriptions')).toBe(raw);
+    expect(await subRepo.listAll(env)).toEqual(JSON.parse(raw));
+    expect(await env.SUBSCRIPTIONS_KV.get('schema_version')).toBe('v3');
+    // Code-only rollback before reopening writes still sees the same old array.
+    expect(JSON.parse(await env.SUBSCRIPTIONS_KV.get('subscriptions'))).toEqual(JSON.parse(raw));
+  });
+  it('skips all scheduled work while maintenance is active, even before migration', async () => {
+    await worker.scheduled(/** @type {any} */({cron:'0 8 * * *'}),{...env,MIGRATION_MAINTENANCE:'1'},/** @type {any} */({}));
+    expect(await env.SUBSCRIPTIONS_KV.get('schema_version')).toBeNull();
+    expect(await env.SUBSCRIPTIONS_KV.get('config')).toBeNull();
+  });
+});
